@@ -1,0 +1,288 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="UTF-8">
+  <title>SecureBox Demo</title>
+
+  <style>
+    body {
+      font-family: sans-serif;
+      padding: 40px;
+      max-width: 800px;
+      margin: auto;
+    }
+    .box {
+      border: 1px solid #ccc;
+      padding: 20px;
+      border-radius: 8px;
+      margin-bottom: 20px;
+    }
+    input, button {
+      width: 100%;
+      padding: 10px;
+      margin-top: 10px;
+    }
+    button {
+      background: #007bff;
+      color: white;
+      border: none;
+      cursor: pointer;
+    }
+    button:hover { background: #0056b3; }
+    ul { padding-left: 20px; }
+    li { margin: 8px 0; }
+    .share-btn {
+      margin-left: 10px;
+      padding: 4px 8px;
+      font-size: 0.9em;
+    }
+    p { font-weight: bold; }
+  </style>
+</head>
+
+<body>
+
+<h1>SecureBox</h1>
+
+<!-- LOGIN -->
+<div class="box">
+  <h3>1. Login</h3>
+  <button onclick="login()">Login with Cognito</button>
+  <p id="auth-status">Not logged in.</p>
+  <button onclick="logout()" style="background:#6c757d">Logout</button>
+</div>
+
+<!-- UPLOAD -->
+<div class="box">
+  <h3>2. Upload File</h3>
+  <input type="file" id="fileInput">
+  <button onclick="uploadFile()">Upload</button>
+  <p id="upload-status"></p>
+</div>
+
+<!-- FILE LIST -->
+<div class="box">
+  <h3>3. My Files</h3>
+  <button onclick="loadFiles()">Refresh File List</button>
+  <ul id="filesList"></ul>
+</div>
+
+<!-- DOWNLOAD -->
+<div class="box">
+  <h3>4. Secure Download Link</h3>
+  <input type="text" id="objectKeyInput" readonly>
+  <button onclick="generateDownloadLink()">Generate Download Link</button>
+  <p id="download-status"></p>
+</div>
+
+<script>
+/* ================= CONFIG ================= */
+
+const CLIENT_ID = "2fkva1dg7n23to7dv2rreg2ip4";
+const COGNITO_DOMAIN =
+  "https://eu-north-1i4vjyk08y.auth.eu-north-1.amazoncognito.com";
+const API_BASE =
+  "https://0vu6dh8kji.execute-api.eu-north-1.amazonaws.com";
+const REDIRECT_URI = "https://staging.d1aw9wt9379y0r.amplifyapp.com/";
+
+/* ========================================= */
+
+/* -------- Handle Cognito redirect -------- */
+(function () {
+  const hash = window.location.hash.substring(1);
+  if (!hash) return;
+
+  const params = new URLSearchParams(hash);
+  const idToken = params.get("id_token");
+
+  if (idToken) {
+    localStorage.setItem("idToken", idToken);
+    window.history.replaceState({}, document.title, window.location.pathname);
+  }
+  updateAuthStatus();
+})();
+
+function updateAuthStatus() {
+  const el = document.getElementById("auth-status");
+  if (localStorage.getItem("idToken")) {
+    el.innerText = "Logged in ✔";
+    el.style.color = "green";
+  } else {
+    el.innerText = "Not logged in.";
+    el.style.color = "black";
+  }
+}
+updateAuthStatus();
+
+/* ------------- Auth ------------ */
+
+function login() {
+  window.location.href =
+    `${COGNITO_DOMAIN}/login` +
+    `?client_id=${CLIENT_ID}` +
+    `&response_type=token` +
+    `&scope=email+openid` +
+    `&redirect_uri=${encodeURIComponent(REDIRECT_URI)}`;
+}
+
+function logout() {
+  localStorage.removeItem("idToken");
+  window.location.href =
+    `${COGNITO_DOMAIN}/logout` +
+    `?client_id=${CLIENT_ID}` +
+    `&logout_uri=${encodeURIComponent(REDIRECT_URI)}`;
+}
+
+/* ------------- Upload ------------ */
+
+async function uploadFile() {
+  const file = document.getElementById("fileInput").files[0];
+  const status = document.getElementById("upload-status");
+  status.style.color = "black";
+
+  if (!file) {
+    status.innerText = "Please select a file.";
+    return;
+  }
+
+  const token = localStorage.getItem("idToken");
+  if (!token) {
+    status.innerText = "You must be logged in.";
+    status.style.color = "red";
+    return;
+  }
+
+  const contentType =
+    file.type && file.type.trim()
+      ? file.type
+      : "application/octet-stream";
+
+  try {
+    status.innerText = "Step 1: Requesting upload URL...";
+
+    const res = await fetch(`${API_BASE}/upload`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "Authorization": "Bearer " + token
+      },
+      body: JSON.stringify({
+        filename: file.name,
+        contentType: contentType
+      })
+    });
+
+    if (!res.ok) {
+      const txt = await res.text();
+      throw new Error(`Upload API failed (${res.status}): ${txt}`);
+    }
+
+    const data = await res.json();
+
+    status.innerText = "Step 2: Uploading to S3...";
+
+    const s3Res = await fetch(data.uploadUrl, {
+      method: "PUT",
+      headers: { "Content-Type": contentType },
+      body: file
+    });
+
+    if (!s3Res.ok) {
+      throw new Error(`S3 upload failed (${s3Res.status})`);
+    }
+
+    status.innerText = "Upload successful ✔";
+    status.style.color = "green";
+
+    if (data.key) {
+      document.getElementById("objectKeyInput").value = data.key;
+    }
+
+    loadFiles();
+
+  } catch (e) {
+    status.innerText = "Error: " + e.message;
+    status.style.color = "red";
+  }
+}
+
+/* ------------- List Files ------------ */
+
+async function loadFiles() {
+  const list = document.getElementById("filesList");
+  list.innerHTML = "Loading...";
+
+  try {
+    const res = await fetch(`${API_BASE}/list-files`, {
+      headers: {
+        "Authorization": "Bearer " + localStorage.getItem("idToken")
+      }
+    });
+
+    if (!res.ok) throw new Error("Unauthorized");
+
+    const files = await res.json();
+    list.innerHTML = "";
+
+    if (!files.length) {
+      list.innerHTML = "<li>No files uploaded.</li>";
+      return;
+    }
+
+    files.forEach(f => {
+      const li = document.createElement("li");
+      li.innerHTML = `
+        ${f.name}
+        <button class="share-btn" onclick="shareFile('${f.key}')">Share</button>
+      `;
+      list.appendChild(li);
+    });
+
+  } catch {
+    list.innerHTML = "<li>Failed to load files</li>";
+  }
+}
+
+function shareFile(key) {
+  document.getElementById("objectKeyInput").value = key;
+  generateDownloadLink();
+}
+
+/* ------------- Download ------------ */
+
+async function generateDownloadLink() {
+  const key = document.getElementById("objectKeyInput").value;
+  const status = document.getElementById("download-status");
+  status.style.color = "black";
+
+  if (!key) {
+    status.innerText = "No file selected.";
+    return;
+  }
+
+  try {
+    const res = await fetch(`${API_BASE}/generate-link`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "Authorization": "Bearer " + localStorage.getItem("idToken")
+      },
+      body: JSON.stringify({ key })
+    });
+
+    if (!res.ok) throw new Error("Failed to generate link");
+
+    const data = await res.json();
+    status.innerHTML =
+      `<a href="${data.downloadUrl}" target="_blank">Download file</a>`;
+    status.style.color = "green";
+
+  } catch {
+    status.innerText = "Error generating download link";
+    status.style.color = "red";
+  }
+}
+</script>
+
+</body>
+</html>
